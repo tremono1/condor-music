@@ -18,7 +18,8 @@
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html, body { margin:0; height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font:16px/1.4 -apple-system, system-ui, "Segoe UI", sans-serif; }
   /* Home-screen app: iOS reports a window shorter than the screen (by the status bar), so the script below sets the real screen height. */
-  html.fit { height:var(--fitH); }
+  html.fit, html.fit body { height:var(--fitH); }
+  html.fit body { position:fixed; top:0; left:0; right:0; }
   body { display:flex; flex-direction:column; padding:calc(env(safe-area-inset-top) + 10px) 0 0; overscroll-behavior:none; user-select:none; -webkit-user-select:none; }
   button { font:inherit; color:inherit; background:var(--card2); border:1px solid var(--line); border-radius:12px; padding:10px 14px; cursor:pointer; }
   button:active { transform:scale(.97); }
@@ -90,15 +91,17 @@
   .toast.on { opacity:1; }
 </style>
 <script>
-  // Fill the whole screen when opened from the home screen (iOS leaves a status-bar-sized gap at the bottom otherwise).
+  // Fill the whole screen when opened from the home screen. iOS can lay the page out a status bar shorter than the
+  // screen, which leaves a strip at the bottom, so the app always takes the screen's own height there.
   (function () {
     var sa = navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+    var el = document.documentElement;
+    window.__fitInfo = 'before fit: window ' + innerWidth + 'x' + innerHeight + ', page ' + el.clientHeight + ', screen ' + screen.width + 'x' + screen.height;
     function fit() {
       if (!sa) return;
       var portrait = innerHeight >= innerWidth, a = screen.width, b = screen.height;
       var h = portrait ? Math.max(a, b) : Math.min(a, b);
-      var el = document.documentElement;
-      if (h > innerHeight) { el.style.setProperty('--fitH', h + 'px'); el.classList.add('fit'); } else el.classList.remove('fit');
+      if (h > 300) { el.style.setProperty('--fitH', h + 'px'); el.classList.add('fit'); }
     }
     fit(); addEventListener('resize', fit); addEventListener('orientationchange', function () { setTimeout(fit, 300); });
   })();
@@ -159,7 +162,7 @@
     <pre id="dlogText" style="white-space:pre-wrap;font-size:12px;margin:8px 0;user-select:text;-webkit-user-select:text"></pre>
     <button class="big" id="bcopylog">Copy log</button>
   </details>
-  <p class="meta">Condor Music · personal player for the Condor music library. Fan arrangements; melodies © Nintendo / Creatures / GAME FREAK.</p>
+  <p class="meta">App version 5. Condor Music · personal player for the Condor music library. Fan arrangements; melodies © Nintendo / Creatures / GAME FREAK.</p>
 </section>
 
 <nav>

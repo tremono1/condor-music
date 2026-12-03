@@ -1,5 +1,5 @@
 // Offline cache for the app itself (songs live in IndexedDB, not here). Bump VERSION when app files change.
-const VERSION = 'condor-music-v4';
+const VERSION = 'condor-music-v5';
 const FILES = ['./', 'index.html', 'app.js', 'vendor/fflate.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => {
