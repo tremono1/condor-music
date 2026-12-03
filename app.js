@@ -401,6 +401,7 @@ document.querySelector('nav').onclick = e => {
 };
 const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
 $('installHint').hidden = standalone;
+dlog(`screen ${screen.width}x${screen.height}, window ${innerWidth}x${innerHeight}, app height ${document.documentElement.clientHeight}${standalone ? ', home-screen app' : ''}`);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 renderTop();
 if (prefs.cur && songs.get(prefs.cur)?.hasAudio) await load(prefs.cur, false);
