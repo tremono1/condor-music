@@ -137,14 +137,21 @@ function setMeta(s) {
   if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.metadata = new MediaMetadata({ title: s.title, artist: `${s.game} · ${s.region}`, album: 'Condor Music',
     artwork: [{ src: art(s.region), sizes: '512x512', type: 'image/png' }] });
+  registerMediaButtons();
 }
-if ('mediaSession' in navigator) {
+// iOS keeps its default ±10 s buttons unless the track buttons are registered once the audio is actually playing,
+// so this runs at start, on every 'play', and after each new song's metadata.
+function registerMediaButtons() {
+  if (!('mediaSession' in navigator)) return;
   const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
-  h('play', () => togglePlay()); h('pause', () => audio.pause());
-  h('nexttrack', () => next()); h('previoustrack', () => prev());
-  h('seekto', d => { audio.currentTime = d.seekTime; });
   h('seekbackward', null); h('seekforward', null);
+  h('previoustrack', () => prev()); h('nexttrack', () => next());
+  h('play', () => togglePlay()); h('pause', () => audio.pause());
+  h('seekto', d => { audio.currentTime = d.seekTime; });
 }
+registerMediaButtons();
+audio.addEventListener('play', registerMediaButtons);
+audio.addEventListener('loadedmetadata', registerMediaButtons);
 
 // ------------------------------------------------------------------ play view
 function renderTop() {
