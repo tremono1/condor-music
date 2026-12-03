@@ -58,29 +58,78 @@ function pickNext() {
 }
 
 // ------------------------------------------------------------------ playback
-let url = null, heardMarked = false;
-async function load(uid, autoplay) {
-  const s = songs.get(uid); if (!s) return;
+// With the screen locked, iOS stops running the app while a song is being read from storage, so a song switched in
+// the background must start with no waiting: the next song (and the previous one) is read ahead of time and kept ready
+// as an object URL, and ⏭ / auto-next swap it in synchronously.
+let heardMarked = false, upcoming = null;            // upcoming = uid of the song ready to go next
+const urls = new Map();                                // uid -> object URL (current, previous, upcoming only)
+async function urlFor(uid) {
+  if (urls.has(uid)) return urls.get(uid);
   const blob = await get('audio', uid);
-  if (!blob) { s.hasAudio = false; await put('songs', s); return next(); }
+  if (!blob) { const s = songs.get(uid); if (s) { s.hasAudio = false; await put('songs', s); } return null; }
+  const u = URL.createObjectURL(blob); urls.set(uid, u); return u;
+}
+function trimUrls() {
+  const keep = new Set([cur, upcoming, history[history.length - 2]]);
+  for (const [uid, u] of urls) if (!keep.has(uid)) { URL.revokeObjectURL(u); urls.delete(uid); }
+}
+async function prepareUpcoming() {
+  const u = pickNext();
+  if (u && u !== upcoming) { upcoming = u; await urlFor(u); dlog('ready next: ' + (songs.get(u)?.title || u)); }
+  if (!u) upcoming = null;
+  const p = history[history.length - 2]; if (p) await urlFor(p);
+  trimUrls();
+}
+// Synchronous switch: set the source and call play() in the same turn as the button press or 'ended' event.
+function start(uid, src, how) {
+  const s = songs.get(uid);
   cur = uid; prefs.cur = uid; savePrefs();
   playedRun.add(uid); if (history[history.length - 1] !== uid) history.push(uid);
   heardMarked = false;
-  if (url) URL.revokeObjectURL(url);
-  url = URL.createObjectURL(blob);
-  audio.src = url;
+  audio.src = src;
   audio.loop = !prefs.auto && s.mode !== 'loop';
-  setMeta(s); renderCard(); renderTop();
-  if (autoplay) { try { await audio.play(); addRecent(uid); } catch { renderCard(); } }
+  const p = audio.play();
+  dlog(`${how}: ${s.title}${document.hidden ? ' (screen off)' : ''}`);
+  if (p) p.then(() => { addRecent(uid); dlog('playing'); })
+    .catch(e => { dlog('play refused: ' + e.name); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; renderPaused(); });
+  setMeta(s);
+  try { navigator.mediaSession?.setPositionState?.({ duration: s.seconds || 1, position: 0, playbackRate: 1 }); } catch {}
+  renderCard(); renderTop();
+  if (upcoming === uid) upcoming = null;
+  prepareUpcoming();
 }
-function next() { const u = pickNext(); if (u) load(u, true); else { cur = null; audio.pause(); audio.removeAttribute('src'); renderCard(); renderTop(); } }
+async function load(uid, autoplay) {
+  const s = songs.get(uid); if (!s) return;
+  const src = await urlFor(uid);
+  if (!src) return next();
+  if (autoplay) return start(uid, src, 'start');
+  cur = uid; prefs.cur = uid; savePrefs();
+  if (history[history.length - 1] !== uid) history.push(uid);
+  heardMarked = false; audio.src = src; audio.loop = !prefs.auto && s.mode !== 'loop';
+  setMeta(s); renderCard(); renderTop(); prepareUpcoming();
+}
+function next(how = 'next') {
+  const u = upcoming;
+  if (u && u !== cur && urls.has(u) && songs.get(u)?.hasAudio && pool().some(s => s.uid === u)) return start(u, urls.get(u), how);
+  dlog(how + ': nothing ready, loading');
+  const n = pickNext();
+  if (n) load(n, true); else { cur = null; audio.pause(); audio.removeAttribute('src'); renderCard(); renderTop(); }
+}
 function prev() {
   if (audio.currentTime > 3) { audio.currentTime = 0; return; }
-  history.pop(); const u = history.pop(); if (u && songs.get(u)?.hasAudio) load(u, true); else audio.currentTime = 0;
+  const p = history[history.length - 2];
+  if (p && urls.has(p) && songs.get(p)?.hasAudio) { history.pop(); history.pop(); return start(p, urls.get(p), 'previous'); }
+  audio.currentTime = 0;
 }
 async function togglePlay() {
   if (!cur) { const u = pickNext(); if (u) return load(u, true); return; }
-  if (audio.paused) { try { await audio.play(); addRecent(cur); } catch {} } else audio.pause();
+  if (audio.paused) { try { await audio.play(); addRecent(cur); } catch (e) { dlog('play refused: ' + e.name); } } else audio.pause();
+}
+// Diagnostics: the last 60 playback events, kept on the phone (Library → Diagnostics) to see what happened while locked.
+let dlogList = (await get('kv', 'dlog')) || [], dlogTimer;
+function dlog(msg) {
+  dlogList.push(new Date().toTimeString().slice(0, 8) + ' ' + msg); dlogList = dlogList.slice(-60);
+  clearTimeout(dlogTimer); dlogTimer = setTimeout(() => saveKV('dlog', dlogList), 300);
 }
 function markHeard(u) { if (!u) return; heard[u] = (heard[u] || 0) + 1; saveKV('heard', heard); }
 function addRecent(u) { recent = [u, ...recent.filter(x => x !== u)].slice(0, 40); saveKV('recent', recent); }
@@ -109,8 +158,8 @@ audio.addEventListener('timeupdate', () => {
 });
 audio.addEventListener('ended', () => {
   const s = songs.get(cur);
-  if (!prefs.auto && s) { audio.currentTime = s.mode === 'loop' && s.loopA ? s.loopA : 0; audio.play().catch(() => {}); return; }
-  next();
+  if (!prefs.auto && s) { audio.currentTime = s.mode === 'loop' && s.loopA ? s.loopA : 0; audio.play().catch(e => dlog('loop play refused: ' + e.name)); return; }
+  next('auto-next');
 });
 audio.addEventListener('play', () => { renderPaused(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
 audio.addEventListener('pause', () => { renderPaused(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; });
@@ -145,12 +194,14 @@ function registerMediaButtons() {
   if (!('mediaSession' in navigator)) return;
   const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
   h('seekbackward', null); h('seekforward', null);
-  h('previoustrack', () => prev()); h('nexttrack', () => next());
+  h('previoustrack', () => { dlog('⏮ pressed'); prev(); }); h('nexttrack', () => { dlog('⏭ pressed'); next('⏭'); });
   h('play', () => togglePlay()); h('pause', () => audio.pause());
   h('seekto', d => { audio.currentTime = d.seekTime; });
 }
 registerMediaButtons();
 audio.addEventListener('play', registerMediaButtons);
+document.addEventListener('visibilitychange', () => dlog(document.hidden ? 'screen off / app hidden' : 'app visible'));
+['stalled', 'error'].forEach(t => audio.addEventListener(t, () => dlog('audio ' + t + (audio.error ? ' ' + audio.error.code : ''))));
 audio.addEventListener('loadedmetadata', registerMediaButtons);
 
 // ------------------------------------------------------------------ play view
@@ -261,6 +312,11 @@ async function renderLib() {
     `<div class="item"><div class="txt"><div class="t">${esc(name)}</div><div class="s">${b.a} of ${b.n} songs on the phone</div></div>
      <button data-rm="${esc(name)}">Remove</button></div>`).join('');
 }
+$('diag').addEventListener('toggle', () => { $('dlogText').textContent = dlogList.join('\n') || 'Nothing logged yet.'; });
+$('bcopylog').onclick = async () => {
+  const text = `Condor Music log (${navigator.userAgent})\n` + dlogList.join('\n');
+  try { await navigator.clipboard.writeText(text); toast('Log copied'); } catch { toast('Select the text and copy it'); }
+};
 $('bimport').onclick = () => $('file').click();
 $('file').onchange = async () => {
   const f = $('file').files[0]; $('file').value = ''; if (!f) return;
@@ -349,4 +405,4 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
 renderTop();
 if (prefs.cur && songs.get(prefs.cur)?.hasAudio) await load(prefs.cur, false);
 else { const u = pickNext(); if (u) await load(u, false); else renderCard(); }
-window.__app = { songs, get decisions() { return decisions; }, get heard() { return heard; }, get cur() { return cur; }, prefs, decide, next, load, importZip, togglePlay, audio };
+window.__app = { songs, get decisions() { return decisions; }, get heard() { return heard; }, get cur() { return cur; }, get upcoming() { return upcoming; }, get log() { return dlogList; }, prefs, decide, next, load, importZip, togglePlay, audio };
