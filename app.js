@@ -1,7 +1,7 @@
 // Condor Music: personal phone player for the Condor music library.
 // Songs arrive as batch zips rendered on the PC; choices go back to the PC as a small progress file.
 // Everything is stored on the phone (IndexedDB); nothing is sent anywhere.
-import { Unzip, UnzipPassThrough, UnzipInflate } from './vendor/fflate.js';
+import { inflateSync } from './vendor/fflate.js';
 
 const $ = id => document.getElementById(id);
 const audio = $('audio');
@@ -327,36 +327,57 @@ $('file').onchange = async () => {
   } catch (err) { $('importState').textContent = 'Import failed: ' + err.message; }
   $('importBar').hidden = true; renderLib();
 };
+// Reads the zip's central directory (its table of contents) and then each file by offset.
+// The older streaming reader scanned the audio for zip markers and broke when a song's bytes happened to contain one (batch 3, 5 Dec 2026).
+async function zipEntries(f) {
+  const bytes = async (start, len) => new Uint8Array(await f.slice(start, start + len).arrayBuffer());
+  const tailLen = Math.min(f.size, 65557), tail = await bytes(f.size - tailLen, tailLen), tv = new DataView(tail.buffer);
+  let e = -1;
+  for (let i = tailLen - 22; i >= 0; i--) if (tv.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('this file is not a zip (or it did not finish downloading)');
+  let count = tv.getUint16(e + 10, true), cdSize = tv.getUint32(e + 12, true), cdOff = tv.getUint32(e + 16, true);
+  if (cdOff === 0xffffffff || count === 0xffff) { // zip64
+    const l = e - 20; if (l < 0 || tv.getUint32(l, true) !== 0x07064b50) throw new Error('zip64 record missing');
+    const z = new DataView((await bytes(Number(tv.getBigUint64(l + 8, true)), 56)).buffer);
+    count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+  }
+  const cd = await bytes(cdOff, cdSize), cv = new DataView(cd.buffer), out = [];
+  for (let p = 0, k = 0; k < count; k++) {
+    if (cv.getUint32(p, true) !== 0x02014b50) throw new Error('damaged zip table of contents');
+    const method = cv.getUint16(p + 10, true), fnl = cv.getUint16(p + 28, true), exl = cv.getUint16(p + 30, true), cml = cv.getUint16(p + 32, true);
+    let csize = cv.getUint32(p + 20, true), usize = cv.getUint32(p + 24, true), off = cv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(cd.subarray(p + 46, p + 46 + fnl));
+    for (let x = p + 46 + fnl, xe = x + exl; x + 4 <= xe;) { // zip64 extra field
+      const id = cv.getUint16(x, true), sz = cv.getUint16(x + 2, true);
+      if (id === 1) { let q = x + 4; if (usize === 0xffffffff) { usize = Number(cv.getBigUint64(q, true)); q += 8; } if (csize === 0xffffffff) { csize = Number(cv.getBigUint64(q, true)); q += 8; } if (off === 0xffffffff) off = Number(cv.getBigUint64(q, true)); }
+      x += 4 + sz;
+    }
+    out.push({ name, method, csize, usize, off });
+    p += 46 + fnl + exl + cml;
+  }
+  const read = async en => {
+    const lh = new DataView((await bytes(en.off, 30)).buffer);
+    if (lh.getUint32(0, true) !== 0x04034b50) throw new Error('damaged zip entry ' + en.name);
+    const raw = await bytes(en.off + 30 + lh.getUint16(26, true) + lh.getUint16(28, true), en.csize);
+    if (en.method === 0) return raw;
+    if (en.method === 8) return inflateSync(raw, { out: new Uint8Array(en.usize) });
+    throw new Error('unsupported compression in ' + en.name);
+  };
+  return { entries: out, read };
+}
 async function importZip(f, progress) {
-  let manifest = null, writes = [];
-  const got = new Set();
-  const uz = new Unzip(entry => {
-    const chunks = [];
-    entry.ondata = (err, chunk, final) => {
-      if (err) throw err;
-      if (chunk && chunk.length) chunks.push(chunk);
-      if (!final) return;
-      if (entry.name === 'batch.json') {
-        const n = chunks.reduce((a, c) => a + c.length, 0), b = new Uint8Array(n); let o = 0;
-        for (const c of chunks) { b.set(c, o); o += c.length; }
-        manifest = JSON.parse(new TextDecoder().decode(b));
-      } else {
-        const m = entry.name.match(/-([0-9a-f]{10})\.m4a$/);
-        if (m) { got.add(m[1]); writes.push(put('audio', new Blob(chunks, { type: 'audio/mp4' }), m[1])); }
-      }
-    };
-    entry.start();
-  });
-  uz.register(UnzipPassThrough); uz.register(UnzipInflate);
-  const rd = f.stream().getReader(); let read = 0;
-  for (;;) {
-    const { done, value } = await rd.read();
-    if (done) { uz.push(new Uint8Array(0), true); break; }
-    uz.push(value); read += value.length; progress(read / f.size);
+  const { entries, read } = await zipEntries(f);
+  const mfe = entries.find(en => en.name === 'batch.json');
+  const manifest = mfe ? JSON.parse(new TextDecoder().decode(await read(mfe))) : null;
+  if (!manifest || manifest.kind !== 'condor-phone-batch') throw new Error('this zip is not a Condor batch (no batch.json)');
+  const got = new Set(), total = entries.reduce((a, en) => a + en.csize, 0) || 1; let done = 0, writes = [];
+  for (const en of entries) {
+    const m = en.name.match(/-([0-9a-f]{10})\.m4a$/);
+    if (m) { const data = await read(en); got.add(m[1]); writes.push(put('audio', new Blob([data], { type: 'audio/mp4' }), m[1])); }
+    done += en.csize; progress(done / total);
     if (writes.length > 6) { await Promise.all(writes); writes = []; }
   }
   await Promise.all(writes);
-  if (!manifest || manifest.kind !== 'condor-phone-batch') throw new Error('this zip is not a Condor batch (no batch.json)');
   const base = Date.parse(manifest.created) || Date.now();
   const recs = manifest.songs.map((s, i) => Object.assign({}, s, { batch: manifest.name, order: base + i, hasAudio: got.has(s.uid) }));
   await idb('songs', 'readwrite', o => { recs.forEach(r => o.put(r)); return null; });
@@ -401,7 +422,7 @@ document.querySelector('nav').onclick = e => {
 };
 const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
 $('installHint').hidden = standalone;
-dlog(`app v5 ${standalone ? 'home-screen' : 'browser'}; ${window.__fitInfo}; after fit: page ${document.body.getBoundingClientRect().height}, nav bottom ${document.querySelector('nav').getBoundingClientRect().bottom}`);
+dlog(`app v6 ${standalone ? 'home-screen' : 'browser'}; ${window.__fitInfo}; after fit: page ${document.body.getBoundingClientRect().height}, nav bottom ${document.querySelector('nav').getBoundingClientRect().bottom}`);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 renderTop();
 if (prefs.cur && songs.get(prefs.cur)?.hasAudio) await load(prefs.cur, false);
